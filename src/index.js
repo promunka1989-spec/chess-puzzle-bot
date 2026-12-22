@@ -26,7 +26,7 @@ export class Player {
     this.sql.exec("CREATE TABLE IF NOT EXISTS hints (level INTEGER, id INTEGER, PRIMARY KEY (level, id))");
   }
   async fetch(req) {
-    const { op, n, id, count, not } = await req.json(), q = (...a) => this.sql.exec(...a).toArray();
+    const { op, n, id, count, not, at, skip } = await req.json(), q = (...a) => this.sql.exec(...a).toArray();
     let pick;
     if (op === "pick") {                      // random puzzle this person has not solved yet
       const done = new Set(q("SELECT id FROM solved WHERE level = ?", n).map(x => x.id)), free = [];
@@ -37,6 +37,12 @@ export class Player {
     if (op === "solve") {
       const used = q("SELECT 1 FROM hints WHERE level = ? AND id = ?", n, id).length;
       q("INSERT OR IGNORE INTO solved VALUES (?, ?, ?, ?)", n, id, used, Date.now());
+    }
+    if (op === "past") {                      // the solved list, oldest first; at = -1 means the newest
+      const all = q("SELECT level, id FROM solved ORDER BY at, rowid");
+      let i = at < 0 ? all.length - 1 : Math.min(at, all.length - 1);
+      if (at < 0 && skip && i >= 0 && all[i].level === skip.n && all[i].id === skip.id) i--;
+      pick = i < 0 ? null : { at: i, n: all[i].level, id: all[i].id };
     }
     const levels = {};
     let total = 0, noHint = 0;
@@ -84,6 +90,11 @@ async function api(env, path, body) {
     const pick = s ? s.id : Math.floor(Math.random() * COUNT[n]);
     return Response.json({ ...await getPuzzle(n, pick), stats: s });
   }
+  if (path === "past") {
+    const s = await player(env, user, { op: "past", at: Number.isInteger(body.at) ? body.at : -1, skip: body.skip });
+    if (user && !s) return new Response("not available", { status: 503 });
+    return Response.json(s && s.id ? { ...await getPuzzle(s.id.n, s.id.id), at: s.id.at, stats: s } : { none: true });
+  }
   if (!Number.isInteger(id) || id < 0 || id >= COUNT[n]) return new Response("bad puzzle", { status: 400 });
   if (path === "hint") return Response.json({ stats: await player(env, user, { op: "hint", n, id }) });
   if (path === "solve") {
@@ -126,7 +137,7 @@ async function onMessage(env, msg, origin) {
   if (priv) await clearOldButtons(env, to);
   return tg(env, "sendMessage", {
     ...to, reply_markup: await playButtons(env, origin, priv),
-    text: `♟ Welcome! Solve ${TOTAL} checkmate puzzles on a real board.\n\nTap or drag the pieces to play your move. Stuck? Tap 💡 Hint to see the answer.\n\nSend /progress to see how many you have solved.\n\nWhat do you want to solve?`
+    text: `♟ Welcome! Solve ${TOTAL} checkmate puzzles on a real board.\n\nTap or drag the pieces to play your move. Stuck? Tap 💡 Hint to see the answer. Tap ‹ Previous to look back at puzzles you have solved.\n\nSend /progress to see how many you have solved.\n\nWhat do you want to solve?`
   });
 }
 // The first version of the bot left three buttons under the typing box. This takes them away.

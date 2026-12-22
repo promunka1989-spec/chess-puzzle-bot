@@ -44,6 +44,8 @@ footer{width:100%;max-width:720px;padding:10px 12px 0}
 .row{display:flex;gap:8px}.row+.row{margin-top:8px}
 footer button{flex:1;min-height:48px;border:0;border-radius:12px;background:var(--panel);color:var(--ink);font:600 16px system-ui,sans-serif}
 footer button:active{opacity:.75}
+footer button:disabled{opacity:.38}
+#hint{flex:1.25}
 #next.go{background:var(--gold);color:#241c08}
 .lv{font-size:15px}.lv small{display:block;font-weight:400;font-size:12px;color:var(--dim)}
 .lv.on{box-shadow:inset 0 0 0 2px var(--gold)}
@@ -57,7 +59,7 @@ button:focus-visible{outline:3px solid #46a0ff}
 <div id="say" aria-live="polite"><strong>Setting up the board…</strong></div>
 <div id="board"><div id="promo"></div></div>
 <footer>
-<div class="row"><button id="hint">💡 Hint</button><button id="next">Next puzzle ›</button></div>
+<div class="row"><button id="prev" disabled>‹ Previous</button><button id="hint">💡 Hint</button><button id="next">Next ›</button></div>
 <div class="row" id="levels"></div>
 </footer>
 </div>
@@ -163,6 +165,7 @@ const SVG = {"P": "<g><path d=\"M22.5 9c-2.21 0-4 1.79-4 4 0 .89.29 1.71.78 2.38
 const art = p => `<svg viewBox="0 0 45 45" aria-hidden="true">${SVG[p]}</svg>`;
 const board = $("board"), LV = [2, 3, 4], WORDS = ["Well spotted!", "Correct!", "Strong move!", "Exactly right!"], NO = ["Not that one", "Wrong move", "That lets the king escape"];
 let lvl = 2, P = null, G = null, step = 0, main = true, busy = true, sel = -1, flip = false, last = [], pcs = {}, sqs = [], sound = true, moves = [], tick = 0, usedHint = false, done = false;
+let past = null, live = null, liveDone = false;      // past: place in the solved list, or null when playing a new puzzle
 const buzz = k => { try { TG.HapticFeedback[k === "tap" ? "impactOccurred" : "notificationOccurred"](k === "tap" ? "light" : k); } catch (e) {} };
 let ac; function note(list) {
   if (!sound) return;
@@ -227,25 +230,56 @@ function drawLevels() {
   $("levels").innerHTML = "";
   LV.forEach(n => {
     const b = document.createElement("button"), s = document.createElement("small");
-    b.className = "lv" + (n === lvl ? " on" : ""); b.textContent = "Mate in " + n;
+    b.className = "lv" + (n === lvl && past === null ? " on" : ""); b.textContent = "Mate in " + n;
     s.textContent = ST ? `${ST.levels[n] || 0} solved` : ""; if (ST) b.append(s);
-    b.onclick = () => { if (n !== lvl || done) { lvl = n; load(); } }; $("levels").append(b);
+    b.onclick = () => { if (n !== lvl || done || past !== null) { lvl = n; load(); } }; $("levels").append(b);
   });
 }
-async function load() {
-  const my = ++tick; busy = true; done = false; sel = -1; $("next").className = ""; $("promo").className = ""; drawLevels();
-  say("", "Setting up the board…");
-  try {
-    const p = await api("next", { n: lvl, not: P && P.n === lvl ? P.id : -1 });
-    if (my !== tick) return;
-    P = p; ST = p.stats || ST;
-  } catch (e) { if (my === tick) { say("bad", "Couldn't load a puzzle", "Check your internet, then tap Next puzzle."); $("next").className = "go"; } return; }
-  G = parse(P.fen); step = 0; main = true; usedHint = false; last = []; flip = !G.w; moves = legal(G);
-  drawSquares(); drawPieces(); drawLevels();
-  $("head").innerHTML = ""; const b = document.createElement("b"); b.textContent = "Mate in " + P.n; $("head").append(b, `  •  Puzzle #${P.id + 1}`);
+const newest = () => (ST ? ST.total : 0);
+function buttons() {
+  $("prev").disabled = past === null ? newest() - (done && !again ? 1 : 0) < 1 : past < 1;
+  $("hint").textContent = past === null ? "💡 Hint" : "▶ Solution";
+  $("next").className = done ? "go" : "";
+}
+let again = false;                                   // true when the puzzle just solved had been solved before
+function begin() { const my = ++tick; busy = true; done = false; again = false; sel = -1; $("promo").className = ""; $("next").className = ""; say("", "Setting up the board…"); return my; }
+const failed = my => { if (my === tick) { say("bad", "Couldn't load the puzzle", "Check your internet, then try again."); } };
+async function load() {                              // a new puzzle
+  const my = begin(), not = live && live.n === lvl ? live.id : -1; past = null; drawLevels(); buttons();
+  let p; try { p = await api("next", { n: lvl, not }); } catch (e) { return failed(my); }
+  if (my !== tick) return;
+  ST = p.stats || ST; live = p; liveDone = false; show(p);
+}
+async function openPast(at) {                        // a puzzle this person has solved; -1 is the newest
+  const my = begin(), skip = past === null && liveDone && live ? { n: live.n, id: live.id } : null;
+  let p; try { p = await api("past", { n: 2, at, skip }); } catch (e) { return failed(my); }
+  if (my !== tick) return;
+  if (p.none) { if (live) { past = null; show(live); } return; }
+  ST = p.stats || ST; past = p.at; show(p);
+}
+function forward() {
+  if (past === null) return load();
+  if (past + 1 < newest() && !(liveDone && past + 2 === newest())) return openPast(past + 1);
+  if (live && !liveDone) { begin(); past = null; lvl = live.n; show(live); } else load();
+}
+function show(p) {
+  P = p; G = parse(P.fen); step = 0; main = true; usedHint = false; last = []; flip = !G.w; moves = legal(G);
+  drawSquares(); drawPieces(); drawLevels(); buttons();
+  $("head").innerHTML = ""; const b = document.createElement("b");
+  b.textContent = past === null ? "Mate in " + P.n : `✅ Solved ${(past + 1).toLocaleString("en-US")} of ${newest().toLocaleString("en-US")}`;
+  $("head").append(b, past === null ? `  •  Puzzle #${P.id + 1}` : `  •  Mate in ${P.n}, #${P.id + 1}`);
   prompt_(); busy = false;
 }
-const prompt_ = () => { const k = P.n - step; say("", (G.w ? "White" : "Black") + " to move", k > 1 ? `Find checkmate in ${k} moves` : "Finish it: checkmate in 1 move"); };
+async function solution() {                          // plays the whole answer from the start
+  const my = begin(); show(P); busy = true; say("", "Watch the solution", "");
+  for (let i = 0; i < P.steps.length; i++) for (const u of [P.steps[i].m, P.steps[i].r]) {
+    if (!u) continue;
+    await wait(850); if (my !== tick) return;
+    const m = fromUci(u); slide(m, G); G = apply(G, m); last = [m.f, m.t]; paint();
+  }
+  done = true; again = true; note(SND.win); buttons(); say("win", "🏆 Checkmate!", "Tap Solution to watch it again.");
+}
+const prompt_ = () => { const k = P.n - step; say("", (G.w ? "White" : "Black") + " to move", past !== null && step === 0 ? "You solved this one. Play it again, or watch the solution." : k > 1 ? `Find checkmate in ${k} moves` : "Finish it: checkmate in 1 move"); };
 
 async function tryMove(m) {
   const my = tick, k = P.n - step; busy = true; sel = -1;
@@ -257,7 +291,7 @@ async function tryMove(m) {
   const good = mated || (main && u === P.steps[step].m) || (k > 1 && k < 4 && lost(g1, k - 1));
   if (!good) {
     paint({ red: [m.f, m.t] }); board.classList.add("shake"); note(SND.bad); buzz("error");
-    say("bad", NO[Math.floor(Math.random() * NO.length)], "Try again, or tap Hint to see the answer.");
+    say("bad", NO[Math.floor(Math.random() * NO.length)], `Try again, or tap ${past === null ? "Hint to see the answer" : "Solution to watch it"}.`);
     await wait(520); board.classList.remove("shake"); if (my !== tick) return;
     G = g0; last = keep; drawPieces(); paint(); busy = false; return;
   }
@@ -271,11 +305,13 @@ async function tryMove(m) {
   prompt_(); busy = false;
 }
 async function win() {
-  const my = tick; done = true; note(SND.win); buzz("success"); $("next").className = "go";
+  const my = tick, at = P; done = true; note(SND.win); buzz("success");
+  if (past !== null) { again = true; buttons(); return say("win", "🏆 Checkmate!", "Solved again. It was already in your total."); }
+  liveDone = true; const before = newest(); buttons();
   say("win", "🏆 Checkmate!", usedHint ? "Solved with a hint." : "Solved without a hint.");
   try {
-    const s = await api("solve", { n: P.n, id: P.id, hint: usedHint });
-    if (s.stats) { ST = s.stats; if (my === tick) { drawLevels(); say("win", "🏆 Checkmate!", `You've solved ${ST.total.toLocaleString("en-US")} puzzle${ST.total === 1 ? "" : "s"} so far.`); } }
+    const s = await api("solve", { n: at.n, id: at.id, hint: usedHint });
+    if (s.stats) { ST = s.stats; again = my === tick && ST.total === before; if (my === tick) { drawLevels(); buttons(); say("win", "🏆 Checkmate!", `You've solved ${ST.total.toLocaleString("en-US")} puzzle${ST.total === 1 ? "" : "s"} so far.`); } }
   } catch (e) { if (my === tick) say("win", "🏆 Checkmate!", "But your progress couldn't be saved. Check your internet."); }
 }
 function choose(f, t) {
@@ -312,6 +348,7 @@ board.addEventListener("pointerup", e => drop(e, true));
 board.addEventListener("pointercancel", e => drop(e, false));
 
 $("hint").onclick = () => {
+  if (past !== null) return void (P && solution());
   if (busy || done || !P) return;
   const m = main ? fromUci(P.steps[step].m) : findMate(G, P.n - step); if (!m) return;
   if (!usedHint) { usedHint = true; api("hint", { n: P.n, id: P.id }).catch(() => {}); }
@@ -319,7 +356,8 @@ $("hint").onclick = () => {
   const nm = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king" }[G.b[m.f].toLowerCase()];
   say("", `💡 Move the ${nm} from ${NAME(m.f)} to ${NAME(m.t)}`, m.p ? `and make it a ${{ q: "queen", r: "rook", b: "bishop", n: "knight" }[m.p]}` : "Play it on the board.");
 };
-$("next").onclick = load;
+$("next").onclick = forward;
+$("prev").onclick = () => openPast(past === null ? -1 : past - 1);
 $("mute").onclick = () => { sound = !sound; $("mute").textContent = sound ? "🔊" : "🔇"; };
 const size = () => document.documentElement.style.setProperty("--h", ((TG && INIT && TG.viewportStableHeight) || innerHeight) + "px");
 addEventListener("resize", size); size();
