@@ -5,6 +5,7 @@
   "workers_dev": true,
   "keep_vars": true,
   "observability": { "enabled": true },
+  "triggers": { "crons": ["30 3,8,14 * * *"] },
   "durable_objects": { "bindings": [{ "name": "PLAYERS", "class_name": "Player" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Player"] }]
 }

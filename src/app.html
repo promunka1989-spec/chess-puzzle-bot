@@ -241,14 +241,15 @@ function buttons() {
   $("hint").textContent = past === null ? "💡 Hint" : "▶ Solution";
   $("next").className = done ? "go" : "";
 }
+let first = null;
 let again = false;                                   // true when the puzzle just solved had been solved before
 function begin() { const my = ++tick; busy = true; done = false; again = false; sel = -1; $("promo").className = ""; $("next").className = ""; say("", "Setting up the board…"); return my; }
 const failed = my => { if (my === tick) { say("bad", "Couldn't load the puzzle", "Check your internet, then try again."); } };
 async function load() {                              // a new puzzle
   const my = begin(), not = live && live.n === lvl ? live.id : -1; past = null; drawLevels(); buttons();
-  let p; try { p = await api("next", { n: lvl, not }); } catch (e) { return failed(my); }
+  let p; try { p = await api("next", { n: lvl, not, want: first }); } catch (e) { return failed(my); }
   if (my !== tick) return;
-  ST = p.stats || ST; live = p; liveDone = false; show(p);
+  first = null; ST = p.stats || ST; live = p; liveDone = false; show(p);
 }
 async function openPast(at) {                        // a puzzle this person has solved; -1 is the newest
   const my = begin(), skip = past === null && liveDone && live ? { n: live.n, id: live.id } : null;
@@ -362,7 +363,10 @@ $("mute").onclick = () => { sound = !sound; $("mute").textContent = sound ? "�
 const size = () => document.documentElement.style.setProperty("--h", ((TG && INIT && TG.viewportStableHeight) || innerHeight) + "px");
 addEventListener("resize", size); size();
 if (TG && INIT) try { TG.ready(); TG.expand(); TG.onEvent("viewportChanged", size); TG.setHeaderColor("#1d2321"); TG.setBackgroundColor("#1d2321"); TG.disableVerticalSwipes(); } catch (e) {}
-const q = +new URLSearchParams(location.search).get("n"); if (LV.includes(q)) lvl = q;
+const Q = new URLSearchParams(location.search), sp = (TG && TG.initDataUnsafe && TG.initDataUnsafe.start_param) || Q.get("tgWebAppStartParam") || "";
+const w = sp.match(/^(?:mate([234])|p([234])_(\d+))$/) || [], q = +(w[1] || w[2] || Q.get("n")), pz = +(w[3] || Q.get("p"));
+if (LV.includes(q)) lvl = q;
+if (pz > 0) first = pz - 1;                          // a puzzle opened from the channel
 load();
 </script>
 </body>

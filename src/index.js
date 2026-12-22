@@ -4,6 +4,11 @@
 // Many of the positions come from the Lichess puzzle database (CC0). Piece drawings by Colin M.L. Burnett.
 import { COUNT, PER_BLOCK, DATA } from "./puzzles.js";
 import APP from "./app.html";
+import { picture } from "./board.js";
+
+const CHANNEL = "@matein2_3and4";
+const CHANNEL_POSTS = false;                // true: the welcome post and the daily puzzles go out
+const DAILY = { 3: 2, 8: 3, 14: 4 };       // hour in UTC: level. The clock runs at :30, so 9 am, 2 pm and 8 pm in India.
 
 const LEVELS = [2, 3, 4];
 const label = n => "Mate in " + n;
@@ -24,18 +29,26 @@ export class Player {
     this.sql = state.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS solved (level INTEGER, id INTEGER, hint INTEGER, at INTEGER, PRIMARY KEY (level, id))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS hints (level INTEGER, id INTEGER, PRIMARY KEY (level, id))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS seen (user INTEGER PRIMARY KEY, first INTEGER, last INTEGER, wins INTEGER)");
   }
   async fetch(req) {
-    const { op, n, id, count, not, at, skip } = await req.json(), q = (...a) => this.sql.exec(...a).toArray();
-    let pick;
+    const { op, n, id, count, not, at, skip, user, since } = await req.json(), q = (...a) => this.sql.exec(...a).toArray();
+    let pick, fresh;
     if (op === "pick") {                      // random puzzle this person has not solved yet
       const done = new Set(q("SELECT id FROM solved WHERE level = ?", n).map(x => x.id)), free = [];
       for (let i = 0; i < count; i++) if (!done.has(i) && i !== not) free.push(i);
       pick = free.length ? free[Math.floor(Math.random() * free.length)] : Math.floor(Math.random() * count);
     }
+    if (op === "seen" || op === "won") {      // only used by the one shared "all-players" counter
+      const w = op === "won" ? 1 : 0, now = Date.now();
+      q("INSERT INTO seen VALUES (?, ?, ?, ?) ON CONFLICT(user) DO UPDATE SET last = ?, wins = wins + ?", user, now, now, w, now, w);
+      return Response.json({});
+    }
+    if (op === "count") return Response.json(q("SELECT COUNT(*) players, COALESCE(SUM(last >= ?1), 0) today, COALESCE(SUM(first >= ?1), 0) fresh, COALESCE(SUM(last >= ?2), 0) week, COALESCE(SUM(wins), 0) wins FROM seen", since, Date.now() - 7 * 864e5)[0]);
     if (op === "hint") q("INSERT OR IGNORE INTO hints VALUES (?, ?)", n, id);
     if (op === "solve") {
       const used = q("SELECT 1 FROM hints WHERE level = ? AND id = ?", n, id).length;
+      fresh = !q("SELECT 1 FROM solved WHERE level = ? AND id = ?", n, id).length;
       q("INSERT OR IGNORE INTO solved VALUES (?, ?, ?, ?)", n, id, used, Date.now());
     }
     if (op === "past") {                      // the solved list, oldest first; at = -1 means the newest
@@ -47,7 +60,7 @@ export class Player {
     const levels = {};
     let total = 0, noHint = 0;
     for (const x of q("SELECT level, COUNT(*) c, SUM(1 - hint) h FROM solved GROUP BY level")) { levels[x.level] = x.c; total += x.c; noHint += x.h; }
-    return Response.json({ id: pick, levels, total, noHint });
+    return Response.json({ id: pick, levels, total, noHint, fresh });
   }
 }
 async function player(env, userId, body) {
@@ -81,13 +94,16 @@ async function whoIs(env, init) {
   if (Date.now() / 1000 - Number(p.get("auth_date")) > 3 * 86400) return null;
   try { return JSON.parse(p.get("user")).id; } catch { return null; }
 }
-async function api(env, path, body) {
+const count = (env, ctx, user, op) => user && ctx.waitUntil(player(env, "all-players", { op, user }));
+async function api(env, ctx, path, body) {
   const n = Number(body.n), id = Number(body.id);
   if (!LEVELS.includes(n)) return new Response("bad level", { status: 400 });
   const user = await whoIs(env, body.init);
   if (path === "next") {
+    count(env, ctx, user, "seen");
     const s = await player(env, user, { op: "pick", n, count: COUNT[n], not: Number(body.not) });
-    const pick = s ? s.id : Math.floor(Math.random() * COUNT[n]);
+    const want = Number.isInteger(body.want) && body.want >= 0 && body.want < COUNT[n];      // a puzzle from the channel
+    const pick = want ? body.want : s ? s.id : Math.floor(Math.random() * COUNT[n]);
     return Response.json({ ...await getPuzzle(n, pick), stats: s });
   }
   if (path === "past") {
@@ -101,6 +117,7 @@ async function api(env, path, body) {
     if (body.hint) await player(env, user, { op: "hint", n, id });
     const stats = await player(env, user, { op: "solve", n, id });
     if (user && !stats) return new Response("not saved", { status: 503 });
+    if (stats && stats.fresh) count(env, ctx, user, "won");
     return Response.json({ stats });
   }
   return new Response("not found", { status: 404 });
@@ -108,26 +125,70 @@ async function api(env, path, body) {
 
 // ---------- Telegram chat ----------
 async function tg(env, method, body) {
+  const form = body instanceof FormData;
   const r = await fetch(`${env.TG_API || "https://api.telegram.org"}/bot${env.TELEGRAM_TOKEN.trim()}/${method}`, {
-    method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" }
+    method: "POST", body: form ? body : JSON.stringify(body), headers: form ? {} : { "content-type": "application/json" }
   });
   const j = await r.json();
   if (!j.ok) console.log(method, j.description);
   return j;
 }
-let botName;
+let me;
+const getMe = async env => me || (me = (await tg(env, "getMe", {})).result);
+// Outside a private chat, buttons are links. With the Mini App turned on in BotFather they open the board at once;
+// without it they open the bot's chat, which then offers the board.
+async function linkTo(env, to) {
+  const m = await getMe(env);
+  return `https://t.me/${m.username}?${m.has_main_web_app ? "startapp" : "start"}=${to}`;
+}
 async function playButtons(env, origin, priv, only) {
-  const levels = only ? [only] : LEVELS, text = n => (only ? "♟ Play: " : "") + label(n);
-  if (priv) return { inline_keyboard: [levels.map(n => ({ text: text(n), web_app: { url: `${origin}/play?n=${n}` } }))] };
-  // Telegram only opens the board from a private chat, so group buttons lead there.
-  botName = botName || (await tg(env, "getMe", {})).result.username;
-  return { inline_keyboard: [levels.map(n => ({ text: text(n), url: `https://t.me/${botName}?start=mate${n}` }))] };
+  const levels = only ? [only] : LEVELS, text = n => (only ? "♟ Play: " : "") + label(n), row = [];
+  for (const n of levels) row.push(priv ? { text: text(n), web_app: { url: `${origin}/play?n=${n}` } } : { text: text(n), url: await linkTo(env, "mate" + n) });
+  return { inline_keyboard: [row] };
+}
+// ---------- the channel ----------
+async function postWelcome(env) {
+  const text = `♟ Welcome to Chess Puzzles: Mate in 2, 3, 4!\n\nThree new checkmate puzzles here every day (India time):\n🌅 9 am: mate in 2\n☀️ 2 pm: mate in 3\n🌙 8 pm: mate in 4\n\n♾ Want more? Solve as many as you like, right now. Tap a button below, move the pieces on the board, then tap Next for another puzzle. There are ${TOTAL} to solve, with hints if you get stuck, and it keeps count of how many you have finished.\n\nChoose a level 👇`;
+  const r = await tg(env, "sendMessage", { chat_id: CHANNEL, text, reply_markup: await playButtons(env, "", false) });
+  if (!r.ok) return "Welcome post failed: " + r.description;
+  const pin = await tg(env, "pinChatMessage", { chat_id: CHANNEL, message_id: r.result.message_id, disable_notification: true });
+  return pin.ok ? "Welcome post is up and pinned." : "Welcome post is up, but pinning failed: " + pin.description;
+}
+async function postPuzzle(env, n) {
+  const got = await player(env, "channel", { op: "pick", n, count: COUNT[n] });      // never the same puzzle twice
+  const p = await getPuzzle(n, got ? got.id : Math.floor(Math.random() * COUNT[n]));
+  const f = new FormData();
+  f.set("chat_id", CHANNEL);
+  f.set("caption", `♟ ${label(n)}: ${p.fen.split(" ")[1] === "w" ? "White" : "Black"} to move\n\nCan you find the checkmate? Tap Play and solve it on the board 👇`);
+  f.set("reply_markup", JSON.stringify({ inline_keyboard: [[{ text: "♟ Play this puzzle", url: await linkTo(env, `p${n}_${p.id + 1}`) }], [{ text: "♾ Solve more puzzles", url: await linkTo(env, "mate" + n) }]] }));
+  f.set("photo", await picture(p.fen), "puzzle.png");
+  const r = await tg(env, "sendPhoto", f);
+  if (r.ok) await player(env, "channel", { op: "solve", n, id: p.id });
+}
+// Numbers for the channel's owner only.
+async function statsText(env, userId) {
+  const m = await tg(env, "getChatMember", { chat_id: CHANNEL, user_id: userId });
+  if (!m.ok || m.result.status !== "creator") return null;
+  const day = 864e5, ist = 5.5 * 36e5, since = Math.floor((Date.now() + ist) / day) * day - ist;
+  const c = await player(env, "all-players", { op: "count", since }), ch = await tg(env, "getChatMemberCount", { chat_id: CHANNEL });
+  if (!c) return "The numbers are not available right now. Please try again later.";
+  const k = x => x.toLocaleString("en-US");
+  return `📈 Your bot (only you can see this)\n\n👥 Players: ${k(c.players)}\n🟢 Played today: ${k(c.today)}\n✨ New today: ${k(c.fresh)}\n📅 Played in the last 7 days: ${k(c.week)}\n🏆 Puzzles solved: ${k(c.wins)}` + (ch.ok ? `\n📣 Channel subscribers: ${k(ch.result)}` : "");
 }
 async function onMessage(env, msg, origin) {
   const t = (msg.text || "").trim(), priv = msg.chat.type === "private";
   const to = { chat_id: msg.chat.id, ...(msg.is_topic_message && msg.message_thread_id ? { message_thread_id: msg.message_thread_id } : {}) };
   if (/^\/progress(@\w+)?$/i.test(t) || t === "📊 My progress")
     return tg(env, "sendMessage", { ...to, text: progressText(msg.from || {}, await player(env, msg.from && msg.from.id, { op: "stats" })) });
+  if (priv && /^\/stats$/i.test(t)) {
+    const text = await statsText(env, msg.from.id);
+    if (text) return tg(env, "sendMessage", { ...to, text });
+  }
+  const one = priv && t.match(/^\/start p([234])_(\d+)$/);                 // from a puzzle in the channel
+  if (one) return tg(env, "sendMessage", {
+    ...to, text: "Your puzzle is ready. Tap to open the board.",
+    reply_markup: { inline_keyboard: [[{ text: `♟ Play: ${label(one[1])}`, web_app: { url: `${origin}/play?n=${one[1]}&p=${one[2]}` } }]] }
+  });
   const m = t.match(/^\/mate([234])(@\w+)?$/i) || t.match(/^\/start mate([234])$/i) || t.match(/^mate in ([234])$/i);
   if (m) {
     if (priv) await clearOldButtons(env, to);
@@ -155,6 +216,10 @@ async function onButton(env, q, origin) {                // buttons on puzzles s
 // ---------- web entry ----------
 const secretFor = async env => hex(await crypto.subtle.digest("SHA-256", enc.encode("hook:" + env.TELEGRAM_TOKEN.trim())));
 export default {
+  async scheduled(event, env, ctx) {
+    const n = DAILY[new Date(event.scheduledTime).getUTCHours()];
+    if (n && CHANNEL_POSTS) ctx.waitUntil(postPuzzle(env, n));
+  },
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     const page = t => new Response(t, { headers: { "content-type": "text/plain; charset=utf-8" } });
@@ -162,7 +227,7 @@ export default {
     if (!env.TELEGRAM_TOKEN) return page("Almost there: add a secret named TELEGRAM_TOKEN in this Worker's Settings, then open /setup again.");
     if (url.pathname.startsWith("/api/") && req.method === "POST") {
       let body; try { body = await req.json(); } catch { return new Response("bad request", { status: 400 }); }
-      return api(env, url.pathname.slice(5), body || {});
+      return api(env, ctx, url.pathname.slice(5), body || {});
     }
     if (url.pathname === "/setup") {
       const r = await tg(env, "setWebhook", { url: url.origin + "/hook", secret_token: await secretFor(env), allowed_updates: ["message", "callback_query"] });
@@ -170,7 +235,10 @@ export default {
       await tg(env, "setMyCommands", { commands: [{ command: "start", description: "Choose a puzzle level" }, ...LEVELS.map(n => ({ command: "mate" + n, description: label(n) + " puzzles" })), { command: "progress", description: "How many puzzles you have solved" }] });
       const menu = await tg(env, "setChatMenuButton", { menu_button: { type: "web_app", text: "Play", web_app: { url: url.origin + "/play" } } });
       const me = await tg(env, "getMe", {});
-      return page(`Done! Your bot is live: https://t.me/${me.result.username}${menu.ok ? "" : "\nThe Play button could not be added: " + menu.description}`);
+      let channel = "";                       // the welcome post goes out once only
+      const w = await player(env, "channel", { op: "stats" }), key = { n: 0, id: 0 };
+      if (CHANNEL_POSTS && w && !w.levels[0]) { channel = "\n" + await postWelcome(env); if (channel.includes("is up")) await player(env, "channel", { op: "solve", ...key }); }
+      return page(`Done! Your bot is live: https://t.me/${me.result.username}${channel}${menu.ok ? "" : "\nThe Play button could not be added: " + menu.description}`);
     }
     if (url.pathname === "/hook" && req.method === "POST") {
       if (req.headers.get("x-telegram-bot-api-secret-token") !== await secretFor(env)) return new Response("no", { status: 403 });
