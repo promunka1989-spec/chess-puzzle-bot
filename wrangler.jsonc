@@ -1,0 +1,10 @@
+{
+  "name": "chess-puzzle-bot",
+  "main": "src/index.js",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": true,
+  "keep_vars": true,
+  "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "PLAYERS", "class_name": "Player" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Player"] }]
+}
