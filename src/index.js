@@ -7,8 +7,8 @@ import APP from "./app.html";
 import { picture } from "./board.js";
 
 const CHANNEL = "@matein2_3and4";
-const CHANNEL_POSTS = false;                // true: the welcome post and the daily puzzles go out
-const DAILY = { 3: 2, 8: 3, 14: 4 };       // hour in UTC: level. The clock runs at :30, so 9 am, 2 pm and 8 pm in India.
+const CHANNEL_POSTS = true;                 // true: the welcome post and the daily puzzles go out
+const DAILY = { 6: 2, 12: 3, 18: 4 };       // hour in UTC: level. Keep in step with "crons" in wrangler.jsonc.
 
 const LEVELS = [2, 3, 4];
 const label = n => "Mate in " + n;
@@ -148,8 +148,8 @@ async function playButtons(env, origin, priv, only) {
 }
 // ---------- the channel ----------
 async function postWelcome(env) {
-  const text = `♟ Welcome to Chess Puzzles: Mate in 2, 3, 4!\n\nThree new checkmate puzzles here every day (India time):\n🌅 9 am: mate in 2\n☀️ 2 pm: mate in 3\n🌙 8 pm: mate in 4\n\n♾ Want more? Solve as many as you like, right now. Tap a button below, move the pieces on the board, then tap Next for another puzzle. There are ${TOTAL} to solve, with hints if you get stuck, and it keeps count of how many you have finished.\n\nChoose a level 👇`;
-  const r = await tg(env, "sendMessage", { chat_id: CHANNEL, text, reply_markup: await playButtons(env, "", false) });
+  const text = `♟ <b>Chess Puzzles: Mate in 2, 3, 4</b>\n\nCan you find the checkmate? Three new puzzles here every day:\n\n🌅 06:00 UTC: Mate in 2\n☀️ 12:00 UTC: Mate in 3\n🌙 18:00 UTC: Mate in 4\n\n🤖 <b>Can't wait? Play with our free bot: @${(await getMe(env)).username}</b>\n\n• ${TOTAL} checkmate puzzles, as many as you like\n• Move the pieces yourself on a real board\n• 💡 Hints when you're stuck\n• 📊 Counts every puzzle you solve\n• ‹ Look back at the ones you've solved\n\nChoose your level and start playing 👇`;
+  const r = await tg(env, "sendMessage", { chat_id: CHANNEL, text, parse_mode: "HTML", reply_markup: await playButtons(env, "", false) });
   if (!r.ok) return "Welcome post failed: " + r.description;
   const pin = await tg(env, "pinChatMessage", { chat_id: CHANNEL, message_id: r.result.message_id, disable_notification: true });
   return pin.ok ? "Welcome post is up and pinned." : "Welcome post is up, but pinning failed: " + pin.description;
